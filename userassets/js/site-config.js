@@ -9,9 +9,10 @@
   const PHONE = '+91 84449 11007';
   const WHATSAPP_NUMBER = '918444911007';
 
-  // Leave empty to send leads to WhatsApp. When set, every form POSTs JSON here.
-  // TODO: add the CRM / Google Apps Script / webhook URL that should receive leads.
-  const LEAD_ENDPOINT = '';
+  // Google Apps Script web app that saves every enquiry in the Google Sheet. If this is empty or
+  // fails, the visitor sees a "Send on WhatsApp" button instead (WhatsApp never opens by itself).
+  // If the script's host changes, update connect-src in vercel.json too.
+  const LEAD_ENDPOINT = 'https://script.google.com/macros/s/AKfycbxTkloMTfGVL5IYde48cgxYX1l6OAVikYhSKXEpGF8ddbSWA28Kbz2ZMrt3sU2OGYqC/exec';
 
   // Google Tag Manager is hard-coded in the <head> of index.html and 404.html; this value is
   // for reference only (site.js never injects GTM). GA4 and the Meta Pixel are configured

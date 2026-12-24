@@ -74,8 +74,8 @@
   }
 
   // Interaction events are pushed in a deferred task so the tap's visual response (modal, link
-  // navigation) paints first (better INP). generate_lead stays synchronous: it must be pushed
-  // before WhatsApp opens, and window.open has to run inside the user's tap.
+  // navigation) paints first (better INP). generate_lead is pushed straight away, once the lead
+  // is confirmed as saved.
   const defer = (fn) => (window.scheduler?.postTask ? window.scheduler.postTask(fn, { priority: 'background' }) : window.setTimeout(fn, 0));
   const track = (eventName, params = {}) => {
     if (eventName !== 'generate_lead') { defer(() => pushEvent(eventName, params)); return; }
@@ -116,7 +116,11 @@
   document.addEventListener('keydown', (event) => { if (event.key === 'Escape') setMenu(false); });
   window.addEventListener('resize', () => { if (window.innerWidth >= 1200) setMenu(false); }, { passive: true });
 
-  /* ---------- WhatsApp + call links ---------- */
+  /* ---------- WhatsApp + call links ----------
+   * WhatsApp links open the enquiry popup first, so the lead is saved before the chat starts.
+   * Their wa.me href is only the no-JavaScript fallback. The .sp-thanks__wa button in the
+   * thank-you panel is the one link that really opens WhatsApp. Call links work directly. */
+  const WHATSAPP_ITEM = 'WhatsApp Chat';
   document.querySelectorAll('[data-wa-message]').forEach((link) => {
     link.href = whatsappUrl(link.dataset.waMessage || `Hi, I'm interested in ${PROJECT}.`);
     link.target = '_blank';
@@ -128,7 +132,15 @@
     const href = link.getAttribute('href') || '';
     const location = link.dataset.trackLocation || link.closest('[data-track-area]')?.dataset.trackArea || 'page';
     if (href.startsWith('tel:')) track('click_call', { link_location: location });
-    else if (href.includes('wa.me/')) track('click_whatsapp', { link_location: location });
+    else if (href.includes('wa.me/')) {
+      if (!link.matches('.sp-thanks__wa') && openWhatsappEnquiry(link, location)) event.preventDefault();
+      else track('click_whatsapp', { link_location: location });
+    }
+  });
+  // Middle-click would otherwise open WhatsApp in a new tab without saving the lead.
+  document.addEventListener('auxclick', (event) => {
+    const link = event.button === 1 && event.target.closest('a[href*="wa.me/"]:not(.sp-thanks__wa)');
+    if (link && openWhatsappEnquiry(link, link.dataset.trackLocation || link.closest('[data-track-area]')?.dataset.trackArea || 'page')) event.preventDefault();
   });
 
   /* ---------- Lead submission (shared by every form) ---------- */
@@ -157,9 +169,9 @@
 
   /**
    * submitLead(details) -> Promise<{ ok, via, whatsappHref }>
-   * POSTs JSON to LEAD_ENDPOINT when configured; otherwise opens WhatsApp with
-   * every detail prefilled. Must be called from the submit handler so the
-   * WhatsApp window is not blocked as a pop-up.
+   * POSTs the lead to LEAD_ENDPOINT (Google Apps Script -> Google Sheet). ok is true only when
+   * the script confirms the save with { ok: true }. If the endpoint is empty or fails, ok is
+   * false and the thank-you panel offers a "Send on WhatsApp" button. Never opens WhatsApp.
    */
   const submitLead = (details) => {
     const lead = {
@@ -169,38 +181,39 @@
       unit: details.unit || '',
       timeframe: details.timeframe || '',
       requested_item: details.requested_item || 'Project details',
+      form_id: details.form_id || '',
+      consent: 'Yes', // every form requires the consent box before it can be submitted
       page_url: window.location.href.split('#')[0],
-      timestamp: new Date().toISOString()
+      landing_page: attribution.landing_page || ''
     };
     ATTRIBUTION_KEYS.forEach((key) => { lead[key] = attribution[key] || ''; });
     const whatsappHref = whatsappUrl(buildWhatsappMessage(lead));
-    const trackLead = (via) => track('generate_lead', {
-      request_item: lead.requested_item,
-      unit_type: lead.unit,
-      form_id: details.form_id || '',
-      timeframe: lead.timeframe,
-      lead_channel: via
-    });
+    if (!config.LEAD_ENDPOINT) return Promise.resolve({ ok: false, via: 'whatsapp', whatsappHref });
 
-    if (config.LEAD_ENDPOINT) {
-      return fetch(config.LEAD_ENDPOINT, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(lead),
-        keepalive: true
-      }).then((response) => {
-        if (!response.ok) throw new Error(`Lead endpoint returned ${response.status}`);
-        trackLead('endpoint');
-        return { ok: true, via: 'endpoint', whatsappHref };
-      }).catch((error) => {
-        console.warn('Lead endpoint failed; offering WhatsApp instead.', error);
-        return { ok: false, via: 'whatsapp', whatsappHref };
+    return fetch(config.LEAD_ENDPOINT, {
+      method: 'POST',
+      // text/plain avoids a CORS preflight, which Apps Script cannot answer.
+      headers: { 'Content-Type': 'text/plain;charset=utf-8' },
+      body: JSON.stringify(lead),
+      keepalive: true
+    }).then((response) => {
+      if (!response.ok) throw new Error(`Lead endpoint returned ${response.status}`);
+      return response.json();
+    }).then((data) => {
+      // Apps Script answers HTTP 200 even when it fails, so only { ok: true } counts as saved.
+      if (data?.ok !== true) throw new Error(`Lead was not saved: ${data?.error || 'unexpected reply'}`);
+      track('generate_lead', {
+        request_item: lead.requested_item,
+        unit_type: lead.unit,
+        form_id: lead.form_id,
+        timeframe: lead.timeframe,
+        lead_channel: 'endpoint'
       });
-    }
-
-    trackLead('whatsapp'); // pushed before WhatsApp opens
-    const opened = window.open(whatsappHref, '_blank', 'noopener,noreferrer');
-    return Promise.resolve({ ok: true, via: 'whatsapp', whatsappHref, opened: Boolean(opened) });
+      return { ok: true, via: 'endpoint', whatsappHref };
+    }).catch((error) => {
+      console.warn('Lead endpoint failed; offering WhatsApp instead.', error);
+      return { ok: false, via: 'whatsapp', whatsappHref };
+    });
   };
   window.submitLead = submitLead;
 
@@ -219,10 +232,11 @@
     const title = panel.querySelector('.sp-thanks__title');
     const text = panel.querySelector('.sp-thanks__text');
     const waLink = panel.querySelector('.sp-thanks__wa');
+    const wantsWhatsapp = item === WHATSAPP_ITEM;
     if (result.ok) {
       if (title) title.textContent = thanksMessage(item, form.dataset.thanks);
-      if (text) text.textContent = result.via === 'whatsapp'
-        ? 'We have opened WhatsApp with your details. Please tap send so our team receives them.'
+      if (text) text.textContent = wantsWhatsapp
+        ? 'Tap below to chat with our team on WhatsApp; the message is already filled in.'
         : 'Your details have reached our sales team. You can also call us on ' + (config.PHONE || '+91 84449 11007') + '.';
     } else {
       if (title) title.textContent = 'We could not send your details just now.';
@@ -230,8 +244,8 @@
     }
     if (waLink) {
       waLink.href = result.whatsappHref;
-      waLink.hidden = result.via !== 'whatsapp';
-      waLink.textContent = result.ok ? 'WhatsApp did not open? Send on WhatsApp' : 'Send on WhatsApp';
+      waLink.hidden = result.ok && !wantsWhatsapp;
+      waLink.textContent = result.ok ? 'Continue on WhatsApp' : 'Send on WhatsApp';
     }
     form.hidden = true;
     panel.hidden = false;
@@ -239,8 +253,13 @@
     panel.focus({ preventScroll: false });
   };
 
+  // Latest submission per form. Resetting a form (e.g. reopening the popup for another item)
+  // clears it, so a slow reply to the earlier enquiry can't show its thank-you over the new one.
+  const pending = new WeakMap();
+
   const resetForm = (form) => {
     const wrap = form.closest('.sp-form-wrap');
+    pending.delete(form);
     form.reset();
     form.hidden = false;
     form.classList.remove('was-validated');
@@ -290,6 +309,8 @@
       }
 
       if (button) { button.disabled = true; button.textContent = 'Sending…'; }
+      const submission = {};
+      pending.set(form, submission);
       submitLead({
         name: name.value,
         phone: mobile,
@@ -299,6 +320,7 @@
         requested_item: field('requested_item')?.value || 'Project details',
         form_id: form.id
       }).then((result) => {
+        if (pending.get(form) !== submission) return;
         if (button) { button.disabled = false; button.textContent = button.dataset.label; }
         showThanks(form, result);
       });
@@ -393,33 +415,49 @@
   let lastTrigger = null;
   const modalApi = modalEl ? { show: () => showModal(modalEl), hide: () => hideModal(modalEl) } : null;
 
-  const openEnquiry = (trigger) => {
+  const openEnquiry = (trigger, options = trigger.dataset) => {
     if (!modalEl || !modalForm || !modalApi) return;
     resetForm(modalForm);
-    const item = trigger.dataset.enquire || 'Project details';
-    const title = trigger.dataset.enquireTitle || (item === 'Project details' ? 'Enquire Now' : `Get the ${item}`);
+    const item = options.enquire || 'Project details';
+    const title = options.enquireTitle || (item === 'Project details' ? 'Enquire Now' : `Get the ${item}`);
     modalEl.querySelector('.sp-modal__title').textContent = title;
     const intro = modalEl.querySelector('.sp-modal__intro');
-    if (intro) intro.textContent = trigger.dataset.enquireIntro || (item === 'Project details'
+    if (intro) intro.textContent = options.enquireIntro || (item === 'Project details'
       ? 'Share your details and the Spacia team will get in touch.'
       : `Share your details and our team will send you the ${item}.`);
     modalForm.elements.namedItem('requested_item').value = item;
-    modalForm.dataset.thanks = trigger.dataset.enquireThanks || '';
+    modalForm.dataset.thanks = options.enquireThanks || '';
     const unit = modalForm.elements.namedItem('unit');
-    if (unit) unit.value = trigger.dataset.enquireUnit || '';
+    if (unit) unit.value = options.enquireUnit || '';
     const submit = modalForm.querySelector('[type="submit"]');
     if (submit) {
-      submit.textContent = trigger.dataset.enquireCta || (item === 'Site Visit' ? 'Book a Site Visit' : item === 'Project details' ? 'Submit Enquiry' : `Get the ${item}`);
+      submit.textContent = options.enquireCta || (item === 'Site Visit' ? 'Book a Site Visit' : item === 'Project details' ? 'Submit Enquiry' : `Get the ${item}`);
       submit.dataset.label = submit.textContent;
     }
     lastTrigger = trigger;
     modalApi.show();
     track('open_enquiry_modal', { request_item: item });
   };
+  // Returns false when the page has no popup, so the link can fall back to opening WhatsApp.
+  const openWhatsappEnquiry = (link, location) => {
+    if (!modalApi || !modalForm) return false;
+    openEnquiry(link, {
+      enquire: WHATSAPP_ITEM,
+      enquireTitle: 'Chat on WhatsApp',
+      enquireIntro: 'Share your details first, then continue to WhatsApp with your message ready.',
+      enquireThanks: 'Thank you! Your details have reached our team.',
+      enquireCta: 'Submit & Continue'
+    });
+    // Keeps click_whatsapp's link_location (floating, mobile-bar…) for the button in the panel.
+    const waButton = modalEl.querySelector('.sp-thanks__wa');
+    if (waButton) waButton.dataset.trackLocation = location;
+    return true;
+  };
   document.addEventListener('click', (event) => {
     const trigger = event.target.closest('[data-enquire]');
     if (!trigger) return;
     event.preventDefault();
+    modalEl?.querySelector('.sp-thanks__wa')?.removeAttribute('data-track-location');
     openEnquiry(trigger);
   });
   modalEl?.addEventListener('shown.bs.modal', () => modalForm?.elements.namedItem('name')?.focus());
